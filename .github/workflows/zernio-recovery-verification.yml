@@ -54,6 +54,16 @@ jobs:
           "$RUNNER_TEMP/recovery-venv/bin/python" -m pip install --disable-pip-version-check -r requirements.txt
           "$RUNNER_TEMP/recovery-venv/bin/python" -m pip check
           "$RUNNER_TEMP/recovery-venv/bin/python" -c 'import sys, importlib.metadata as m; assert sys.version_info[:3] == (3,14,3); assert m.version("requests") == "2.33.0"; assert m.version("psycopg2-binary") == "2.9.12"; assert m.version("Pillow") == "11.3.0"'
+      - name: Validate transfer-helper syntax and pinned operator bytes
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          $path = Join-Path $PWD 'scripts/recovery/Transfer-Recovery.ps1'
+          [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors) | Out-Null
+          if ($errors.Count) { throw 'Transfer helper syntax failed' }
+          $actual = (Get-FileHash -Algorithm SHA256 scripts/recovery/zernio_recovery.py).Hash.ToLowerInvariant()
+          if (-not (Get-Content -Raw $path).Contains("`$expectedScriptHash = '$actual'")) { throw 'Pinned operator checksum differs' }
       - name: Run complete recovery CLIs with real PostgreSQL and blocked external networking
         run: |
           set -euo pipefail

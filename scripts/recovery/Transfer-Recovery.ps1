@@ -13,9 +13,20 @@ function Invoke-Checked([string]$Program, [string[]]$Arguments) {
 if (-not (Test-Path -LiteralPath $localDirectory)) {
     New-Item -ItemType Directory -Path $localDirectory | Out-Null
 }
-$identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-$grant = '{0}:(OI)(CI)F' -f $identity
-Invoke-Checked 'icacls.exe' @($localDirectory, '/inheritance:r', '/grant:r', $grant) | Out-Null
+if ((Get-Item -LiteralPath $localDirectory).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+    throw 'The local backup directory is a link/junction; stop.'
+}
+$userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+$acl = [System.Security.AccessControl.DirectorySecurity]::new()
+$acl.SetOwner($userSid)
+$acl.SetAccessRuleProtection($true, $false)
+$rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
+    $userSid, [System.Security.AccessControl.FileSystemRights]::FullControl,
+    [System.Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit',
+    [System.Security.AccessControl.PropagationFlags]::None,
+    [System.Security.AccessControl.AccessControlType]::Allow)
+$acl.AddAccessRule($rule)
+Set-Acl -LiteralPath $localDirectory -AclObject $acl
 $targetFile = Join-Path $localDirectory 'render-ssh-target.txt'
 $sshOptions = @('-o','StrictHostKeyChecking=yes')
 
