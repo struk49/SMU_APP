@@ -118,7 +118,10 @@ class RecoveryTests(unittest.TestCase):
     def setUpClass(cls):
         import psycopg2
         assert sys.platform.startswith('linux') and sys.version_info[:3] == (3,14,3)
-        assert sorted(p.name for p in Path('/sys/class/net').iterdir()) == ['lo']
+        # sysfs can retain the host mount's network view after unshare --net.
+        # These kernel socket/route queries inspect this process's actual namespace.
+        assert sorted(name for _,name in socket.if_nameindex()) == ['lo']
+        assert json.loads(subprocess.check_output(['ip','-j','route','show'],text=True)) == []
         cls.conn=psycopg2.connect(require_dsn())
         cls.conn.autocommit=True
         with cls.conn.cursor() as cur:
