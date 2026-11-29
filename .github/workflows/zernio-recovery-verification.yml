@@ -1,0 +1,89 @@
+name: SMU isolated Zernio recovery verification
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  recovery-postgres-linux:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'codex/zernio-recovery-verification'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: synthetic-db-password
+          POSTGRES_DB: smu_recovery_test
+        volumes:
+          - /tmp/smu-recovery-pg-socket:/var/run/postgresql
+        options: >-
+          --health-cmd "pg_isready -U postgres -d smu_recovery_test"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    steps:
+      - name: Check out exact recovery review head
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up production Python
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.14.3'
+      - name: Verify immutable application baseline and scope
+        env:
+          REVIEW_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$REVIEW_SHA"
+          test "$(git merge-base HEAD c3d6bebfd3798f21017c4bd41e3ecfa0d0e0a8bd)" = c3d6bebfd3798f21017c4bd41e3ecfa0d0e0a8bd
+          git diff --exit-code c3d6bebfd3798f21017c4bd41e3ecfa0d0e0a8bd HEAD -- . ':!scripts/recovery' ':!.github/workflows/zernio-recovery-verification.yml'
+          echo "Recovery review head: $REVIEW_SHA" >> "$GITHUB_STEP_SUMMARY"
+          sha256sum scripts/recovery/zernio_recovery.py | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Install exact committed production dependencies
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/recovery-venv"
+          "$RUNNER_TEMP/recovery-venv/bin/python" -m pip install --disable-pip-version-check -r requirements.txt
+          "$RUNNER_TEMP/recovery-venv/bin/python" -m pip check
+          "$RUNNER_TEMP/recovery-venv/bin/python" -c 'import sys, importlib.metadata as m; assert sys.version_info[:3] == (3,14,3); assert m.version("requests") == "2.33.0"; assert m.version("psycopg2-binary") == "2.9.12"; assert m.version("Pillow") == "11.3.0"'
+      - name: Validate transfer-helper syntax and pinned operator bytes
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          $path = Join-Path $PWD 'scripts/recovery/Transfer-Recovery.ps1'
+          [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors) | Out-Null
+          if ($errors.Count) { throw 'Transfer helper syntax failed' }
+          $actual = (Get-FileHash -Algorithm SHA256 scripts/recovery/zernio_recovery.py).Hash.ToLowerInvariant()
+          if (-not (Get-Content -Raw $path).Contains("`$expectedScriptHash = '$actual'")) { throw 'Pinned operator checksum differs' }
+      - name: Run complete recovery CLIs with real PostgreSQL and blocked external networking
+        run: |
+          set -euo pipefail
+          test -S /tmp/smu-recovery-pg-socket/.s.PGSQL.5432
+          mkdir -p "$RUNNER_TEMP/recovery-ci-home"
+          sudo unshare --net bash -euo pipefail -c '
+            ip link set lo up
+            exec env -i PATH=/usr/bin:/bin HOME="$1/recovery-ci-home" LANG=C.UTF-8 \
+              PYTHONDONTWRITEBYTECODE=1 \
+              SMU_RECOVERY_TEST_DSN="postgresql://postgres:synthetic-db-password@/smu_recovery_test?host=/tmp/smu-recovery-pg-socket" \
+              "$1/recovery-venv/bin/python" -B "$2/scripts/recovery/test_recovery_postgres.py"
+          ' -- "$RUNNER_TEMP" "$GITHUB_WORKSPACE" 2>&1 | tee "$RUNNER_TEMP/recovery-tests.log"
+      - name: Report verification scope
+        if: always()
+        run: |
+          set -euo pipefail
+          echo 'Ubuntu 24.04 / Python 3.14.3 / disposable PostgreSQL 17.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Production requirements unchanged; no application imports; mocked Zernio GETs only.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'All application tests execute in a loopback-only network namespace; PostgreSQL uses a local Unix socket.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'No production credentials, production database, provider mutations, publishing or scheduling.' >> "$GITHUB_STEP_SUMMARY"
+          if test -f "$RUNNER_TEMP/recovery-tests.log"; then
+            tail -n 8 "$RUNNER_TEMP/recovery-tests.log" >> "$GITHUB_STEP_SUMMARY"
+          fi
