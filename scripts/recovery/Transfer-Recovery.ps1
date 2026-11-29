@@ -41,8 +41,13 @@ if ($Action -eq 'Upload') {
     }
     # Fail closed on unknown host keys. Establish trust separately using Render's official fingerprints.
     $prepare = @'
-import hashlib, os, pathlib, stat, sys
+import hashlib, importlib.metadata as metadata, os, pathlib, shutil, stat, subprocess, sys
 assert sys.version_info[:3] == (3,14,3), 'Unexpected Python runtime'
+assert os.getenv('RENDER_GIT_COMMIT')=='b84ce74b94d280fd24a1bd3512fdae414f668873', 'Live revision changed; stop'
+assert metadata.version('requests')=='2.33.0' and metadata.version('psycopg2-binary')=='2.9.12', 'Dependency versions differ'
+assert shutil.which('openssl'), 'OpenSSL missing'
+version=subprocess.check_output([shutil.which('openssl'),'version'],text=True,timeout=5).strip()
+assert version.startswith('OpenSSL '), 'Unexpected crypto runtime'
 p=pathlib.Path('/tmp/smu-zernio-recovery')
 if not p.exists(): p.mkdir(mode=0o700)
 s=p.lstat()
@@ -52,7 +57,7 @@ if f.exists() or f.is_symlink():
     s=f.lstat()
     assert stat.S_ISREG(s.st_mode) and s.st_uid==os.getuid(), 'Unsafe operator file'
     assert hashlib.sha256(f.read_bytes()).hexdigest()=='EXPECTED_HASH', 'Existing operator differs; stop'
-print('Private transfer directory and runtime verified')
+print('Private transfer directory, revision and dependencies verified; '+version)
 '@
     $prepare = $prepare.Replace('EXPECTED_HASH',$expectedScriptHash)
     $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($prepare))
